@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Share to Discord
 // @namespace    https://github.com/psycho909/xsharedtoiscord
-// @version      1.0.0
+// @version      1.0.1
 // @description  在 X (Twitter) 原生互動列新增多顆自訂分享按鈕，一鍵推送至指定 Discord 頻道與討論串，支援跨電腦雲端自動同步。
 // @author       psycho909
 // @match        https://x.com/*
@@ -90,6 +90,8 @@
     renderRev: 1, // 設定或歷史變更時遞增，觸發按鈕重繪
     latestVersion: '',
     updateToast: null,
+    scanCount: 0,
+    lastError: '',
     syncStatus: { level: 'idle', message: '尚未同步', at: 0 },
   };
 
@@ -1258,21 +1260,44 @@ textarea.input{resize:vertical;min-height:70px;font-family:Consolas,"Cascadia Co
   const STATUS_RE = /\/([^/?#]+)\/status\/(\d+)/;
 
   /**
-   * 判斷節點是否位於引用推文（Quote Tweet）框內。
-   * 主貼文本身不在 div[role="link"] 內；引用卡片則包在 article 內部的 div[role="link"]。
-   * 注意：X 的 <a> 也帶 role="link"（例如時間連結、相片連結），因此只比對 div。
+   * 找出主貼文底部互動列。
+   * 引用推文卡片內沒有回覆按鈕，因此 article 內的 [data-testid="reply"] 必屬於主貼文。
+   * 優先取其所在的 div[role="group"]；若 X 改版移除 role="group"，
+   * 則往上尋找同時包含 like 與 retweet 的最近祖先作為互動列。
    */
-  function isInQuote(node, article) {
+  function findActionBar(article) {
+    for (const reply of article.querySelectorAll('[data-testid="reply"]')) {
+      const group = reply.closest('div[role="group"]');
+      if (group && group !== article && article.contains(group)) return group;
+      let p = reply.parentElement;
+      while (p && p !== article) {
+        if (
+          p.querySelector('[data-testid="like"],[data-testid="unlike"]') &&
+          p.querySelector('[data-testid="retweet"],[data-testid="unretweet"]')
+        ) {
+          return p;
+        }
+        p = p.parentElement;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * 判斷節點是否位於引用推文（Quote Tweet）框內。
+   * 引用卡片包在 article 內部的 div[role="link"]（X 的 <a> 也帶 role="link"，因此只比對 div）。
+   * 若某個 div[role="link"] 同時包住主互動列，代表它是主貼文外框而非引用框，不可排除。
+   */
+  function isInQuote(node, article, bar) {
     const link = node.closest('div[role="link"]');
-    return !!(link && link !== article && article.contains(link));
+    if (!link || link === article || !article.contains(link)) return false;
+    const actionBar = bar === undefined ? findActionBar(article) : bar;
+    return !(actionBar && link.contains(actionBar));
   }
 
   function mainNodes(article, selector) {
-    return Array.from(article.querySelectorAll(selector)).filter((n) => !isInQuote(n, article));
-  }
-
-  function findActionBar(article) {
-    return mainNodes(article, 'div[role="group"]').find((g) => g.querySelector('[data-testid="reply"]')) || null;
+    const bar = findActionBar(article);
+    return Array.from(article.querySelectorAll(selector)).filter((n) => !isInQuote(n, article, bar));
   }
 
   function extractStatusInfo(article) {
@@ -1420,13 +1445,13 @@ textarea.input{resize:vertical;min-height:70px;font-family:Consolas,"Cascadia Co
   /** 讀取 X 原生互動按鈕的次要文字色與頁面底色，自動相容淺色／Dim／Lights out 主題 */
   function detectColors(bar) {
     let fg = '';
-    const ref = bar.querySelector('[data-testid="reply"]');
-    if (ref) fg = getComputedStyle(ref.querySelector('div[dir]') || ref).color;
     let ring = '';
     try {
-      ring = getComputedStyle(document.body).backgroundColor;
+      const ref = bar.querySelector('[data-testid="reply"]');
+      if (ref) fg = window.getComputedStyle(ref.querySelector('div[dir]') || ref).color;
+      ring = window.getComputedStyle(document.body).backgroundColor;
     } catch (e) {
-      ring = '';
+      /* 取色失敗時使用預設色 */
     }
     if (!ring || ring === 'rgba(0, 0, 0, 0)' || ring === 'transparent') ring = '#ffffff';
     return { fg: fg || 'rgb(113, 118, 123)', ring };
@@ -1494,21 +1519,67 @@ textarea.input{resize:vertical;min-height:70px;font-family:Consolas,"Cascadia Co
 
   function scanAll() {
     if (!state.config) return;
+    state.scanCount++;
     const buttons = enabledButtons();
     document.querySelectorAll(TWEET_SELECTOR).forEach((article) => {
       try {
         processArticle(article, buttons);
       } catch (err) {
+        state.lastError = `${err && err.name}: ${err && err.message}`;
         console.warn('[X2DC] 注入按鈕失敗', err);
       }
     });
   }
 
+  /** 診斷目前頁面的注入狀態（油猴選單「🩺 診斷按鈕注入」） */
+  function diagnoseInjection() {
+    const articles = [...document.querySelectorAll(TWEET_SELECTOR)];
+    const bars = articles.filter((a) => findActionBar(a)).length;
+    const groups = document.querySelectorAll('.x2dc-btn-group').length;
+    const firstGroup = document.querySelector('.x2dc-btn-group');
+    let rect = '無';
+    if (firstGroup) {
+      const r = firstGroup.getBoundingClientRect();
+      rect = `${Math.round(r.width)}×${Math.round(r.height)} @ (${Math.round(r.x)}, ${Math.round(r.y)})`;
+    }
+    const lines = [
+      `🩺 X Share to Discord v${LOCAL_VERSION} 診斷`,
+      `貼文 article：${articles.length}`,
+      `找到互動列：${bars}`,
+      `已注入按鈕群組：${groups}（第一組尺寸 ${rect}）`,
+      `啟用中的按鈕：${enabledButtons().length} / ${state.config.buttons.length}`,
+      `掃描次數：${state.scanCount}`,
+      `最後錯誤：${state.lastError || '無'}`,
+    ];
+    console.info('[X2DC]', lines.join(' | '));
+    toast(lines.join('\n'), { type: 'info', duration: 0 });
+  }
+
+  /**
+   * 下一幀執行：requestAnimationFrame 與 setTimeout 競速，先到者執行一次。
+   * 瀏覽器在部分情況（分頁休眠、視窗被遮蔽、效率模式、油猴沙盒限制）不會觸發 rAF，
+   * 若只依賴 rAF 會導致掃描永遠不執行、按鈕完全不出現。
+   */
+  function nextFrame(cb) {
+    let done = false;
+    const run = () => {
+      if (done) return;
+      done = true;
+      cb();
+    };
+    try {
+      if (typeof window.requestAnimationFrame === 'function') window.requestAnimationFrame(run);
+    } catch (e) {
+      /* 由 setTimeout 備援 */
+    }
+    setTimeout(run, 120);
+  }
+
   let scanQueued = false;
   function scheduleScan() {
-    if (scanQueued || typeof requestAnimationFrame !== 'function') return;
+    if (scanQueued || typeof document === 'undefined') return;
     scanQueued = true;
-    requestAnimationFrame(() => {
+    nextFrame(() => {
       scanQueued = false;
       scanAll();
     });
@@ -2552,6 +2623,7 @@ textarea.input{resize:vertical;min-height:70px;font-family:Consolas,"Cascadia Co
     GM_registerMenuCommand('🔄 檢查程式碼更新', () => {
       checkForUpdate({ manual: true }).catch((err) => toast(`無法檢查更新：${err.message}`, { type: 'error' }));
     });
+    GM_registerMenuCommand('🩺 診斷按鈕注入', diagnoseInjection);
   }
 
   /** 其他分頁或雲端同步寫入設定時，所有開啟中的 X 分頁即時重繪（本分頁的寫入已直接套用，略過） */
@@ -2574,11 +2646,23 @@ textarea.input{resize:vertical;min-height:70px;font-family:Consolas,"Cascadia Co
   function boot() {
     state.config = loadConfig();
     setHistoryState(loadHistory());
-    ensurePageStyle();
-    ensureUiRoot();
-    registerMenus();
-    registerValueListeners();
-    startObserver();
+    // 各步驟獨立容錯：任一步失敗都不影響按鈕注入
+    const steps = [
+      ['樣式', ensurePageStyle],
+      ['UI 根節點', ensureUiRoot],
+      ['選單', registerMenus],
+      ['貼文監聽', startObserver],
+      ['跨分頁同步', registerValueListeners],
+    ];
+    steps.forEach(([name, fn]) => {
+      try {
+        fn();
+      } catch (err) {
+        state.lastError = `${name}：${err && err.message}`;
+        console.error(`[X2DC] 啟動步驟「${name}」失敗`, err);
+      }
+    });
+    console.info(`[X2DC] X Share to Discord v${LOCAL_VERSION} 已啟動`);
     setTimeout(() => {
       checkForUpdate().catch((err) => console.warn('[X2DC] 檢查更新失敗', err));
       autoPull();
