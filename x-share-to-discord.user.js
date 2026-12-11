@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Share to Discord
 // @namespace    https://github.com/psycho909/xsharedtoiscord
-// @version      1.0.1
+// @version      1.0.2
 // @description  在 X (Twitter) 原生互動列新增多顆自訂分享按鈕，一鍵推送至指定 Discord 頻道與討論串，支援跨電腦雲端自動同步。
 // @author       psycho909
 // @match        https://x.com/*
@@ -1256,14 +1256,39 @@ textarea.input{resize:vertical;min-height:70px;font-family:Consolas,"Cascadia Co
   /* =========================================================================
    * 模組 12：X 推文 DOM 解析（排除引用推文）
    * ========================================================================= */
-  const TWEET_SELECTOR = 'article[data-testid="tweet"]';
+  /*
+   * X 的 DOM 有兩代，兩者都要支援：
+   * - 舊版：article[data-testid="tweet"]、[data-testid="reply"] 等 testid、<time datetime>。
+   * - 新版（2026-12 起陸續推出）：完全移除 data-testid；外層為 <article role="none">，
+   *   引用推文是 div[role="link"] 內「巢狀」的 <article>；發文時間只剩 /status/ 連結文字，沒有 <time>。
+   * 一律以「不在其他 article 內的最外層 article」作為貼文單位。
+   */
+  const TWEET_SELECTOR = 'article';
   const STATUS_RE = /\/([^/?#]+)\/status\/(\d+)/;
+  const TWITTER_EPOCH = 1288834974657n;
+
+  /** 取得頁面上所有最外層貼文 article（排除巢狀在其他 article 內的引用推文） */
+  function getTweetArticles(root) {
+    return Array.from((root || document).querySelectorAll(TWEET_SELECTOR)).filter(
+      (a) => !(a.parentElement && a.parentElement.closest(TWEET_SELECTOR))
+    );
+  }
+
+  /** 由任一節點找出所屬的最外層貼文 article */
+  function findTweetArticle(el) {
+    let a = el.closest(TWEET_SELECTOR);
+    while (a && a.parentElement) {
+      const outer = a.parentElement.closest(TWEET_SELECTOR);
+      if (!outer) break;
+      a = outer;
+    }
+    return a;
+  }
 
   /**
    * 找出主貼文底部互動列。
-   * 引用推文卡片內沒有回覆按鈕，因此 article 內的 [data-testid="reply"] 必屬於主貼文。
-   * 優先取其所在的 div[role="group"]；若 X 改版移除 role="group"，
-   * 則往上尋找同時包含 like 與 retweet 的最近祖先作為互動列。
+   * 舊版：從 [data-testid="reply"] 找所在的 div[role="group"]（或同時含 like 與 retweet 的祖先）。
+   * 新版：取屬於本 article（非巢狀引用 article、非引用框）且含 3 個以上按鈕／連結的 [role="group"]。
    */
   function findActionBar(article) {
     for (const reply of article.querySelectorAll('[data-testid="reply"]')) {
@@ -1280,19 +1305,43 @@ textarea.input{resize:vertical;min-height:70px;font-family:Consolas,"Cascadia Co
         p = p.parentElement;
       }
     }
-    return null;
+    const candidates = Array.from(article.querySelectorAll('[role="group"]')).filter(
+      (g) =>
+        g.closest(TWEET_SELECTOR) === article &&
+        !g.classList.contains('x2dc-btn-group') &&
+        g.querySelectorAll('button, [role="button"], a[href]').length >= 3
+    );
+    // 優先選擇不在 div[role="link"] 內者；最後一個通常是貼文底部互動列
+    const outside = candidates.filter((g) => !g.closest('div[role="link"]'));
+    const list = outside.length ? outside : candidates;
+    return list.length ? list[list.length - 1] : null;
   }
 
   /**
    * 判斷節點是否位於引用推文（Quote Tweet）框內。
-   * 引用卡片包在 article 內部的 div[role="link"]（X 的 <a> 也帶 role="link"，因此只比對 div）。
-   * 若某個 div[role="link"] 同時包住主互動列，代表它是主貼文外框而非引用框，不可排除。
+   * - 新版：引用推文是巢狀的 <article>，節點最近的 article 不是本 article 即屬引用。
+   * - 舊版：引用卡片包在 article 內部的 div[role="link"]（X 的 <a> 也帶 role="link"，因此只比對 div）。
+   *   若某個 div[role="link"] 同時包住主互動列，代表它是主貼文外框而非引用框，不可排除。
    */
   function isInQuote(node, article, bar) {
+    const ownArticle = node.closest(TWEET_SELECTOR);
+    if (ownArticle && ownArticle !== article && article.contains(ownArticle)) return true;
     const link = node.closest('div[role="link"]');
     if (!link || link === article || !article.contains(link)) return false;
     const actionBar = bar === undefined ? findActionBar(article) : bar;
     return !(actionBar && link.contains(actionBar));
+  }
+
+  /** 由推文 ID（Snowflake）推算發文時間，供新版 DOM 無 <time> 時使用 */
+  function snowflakeToIso(id) {
+    try {
+      const offset = BigInt(id) >> 22n;
+      // 2010-11 以前的舊式流水號 ID 不含時間資訊（offset 為 0）；不以 Date.now() 作上限，避免本機時鐘落後時失效
+      if (offset > 0n) return new Date(Number(offset + TWITTER_EPOCH)).toISOString();
+    } catch (e) {
+      /* ID 格式異常 */
+    }
+    return '';
   }
 
   function mainNodes(article, selector) {
@@ -1307,12 +1356,20 @@ textarea.input{resize:vertical;min-height:70px;font-family:Consolas,"Cascadia Co
       const m = a && (a.getAttribute('href') || '').match(STATUS_RE);
       if (m) return { user: m[1], id: m[2] };
     }
-    // 2) 主貼文中其他 /status/ 連結（分析、相片連結等，同屬主貼文 ID）
+    // 2) 互動列中的「查看貼文分析」連結（/user/status/id/analytics），必屬主貼文
+    const bar = findActionBar(article);
+    if (bar) {
+      for (const a of bar.querySelectorAll('a[href*="/status/"]')) {
+        const m = (a.getAttribute('href') || '').match(STATUS_RE);
+        if (m) return { user: m[1], id: m[2] };
+      }
+    }
+    // 3) 主貼文中其他 /status/ 連結（時間連結、相片連結等，同屬主貼文 ID）
     for (const a of mainNodes(article, 'a[href*="/status/"]')) {
       const m = (a.getAttribute('href') || '').match(STATUS_RE);
       if (m) return { user: m[1], id: m[2] };
     }
-    // 3) 詳情頁焦點貼文 <time> 無連結包裹：從網址列解析
+    // 4) 詳情頁焦點貼文無任何連結：從網址列解析
     const m = window.location.pathname.match(/^\/([^/]+)\/status\/(\d+)/);
     if (m) return { user: m[1], id: m[2] };
     return null;
@@ -1346,10 +1403,17 @@ textarea.input{resize:vertical;min-height:70px;font-family:Consolas,"Cascadia Co
     const status = extractStatusInfo(article);
     if (!status) return null;
 
+    const bar = findActionBar(article);
+    const main = (selector) => Array.from(article.querySelectorAll(selector)).filter((n) => !isInQuote(n, article, bar));
+    const userPath = `/${status.user}`.toLowerCase();
+    const isAuthorLink = (a) => (a.getAttribute('href') || '').toLowerCase() === userPath;
+
+    // 推主名稱與帳號
     let authorName = '';
     let authorHandle = '';
-    const userBlock = mainNodes(article, '[data-testid="User-Name"]')[0];
+    const userBlock = main('[data-testid="User-Name"]')[0];
     if (userBlock) {
+      // 舊版 DOM
       const lines = (userBlock.innerText || textWithEmoji(userBlock))
         .split('\n')
         .map((s) => s.trim())
@@ -1357,19 +1421,41 @@ textarea.input{resize:vertical;min-height:70px;font-family:Consolas,"Cascadia Co
       authorHandle = lines.find((s) => /^@\w+$/.test(s)) || '';
       const nameLink = userBlock.querySelector('a[href^="/"]');
       authorName = (nameLink ? textWithEmoji(nameLink).trim() : '') || lines.find((s) => !s.startsWith('@')) || '';
-      if (authorName.startsWith('@')) authorName = '';
+    } else {
+      // 新版 DOM：連到推主個人頁、文字不以 @ 開頭的連結即為顯示名稱
+      for (const a of main('a[href]')) {
+        // 略過頭像連結（名稱中的 Emoji 也是 <img>，因此只排除大頭貼圖片）
+        if (!isAuthorLink(a) || a.querySelector('img[src*="/profile_images/"]')) continue;
+        const t = textWithEmoji(a).replace(/\s+/g, ' ').trim();
+        if (!t) continue;
+        if (t.startsWith('@')) {
+          if (!authorHandle && /^@\w+$/.test(t)) authorHandle = t;
+        } else if (!authorName) {
+          authorName = t;
+        }
+      }
     }
+    if (authorName.startsWith('@')) authorName = '';
     if (!authorHandle) authorHandle = '@' + status.user;
 
-    const textEl = mainNodes(article, '[data-testid="tweetText"]')[0];
+    // 內文：舊版 tweetText；新版為帶 lang 屬性的內文區塊
+    const textEl = main('[data-testid="tweetText"]')[0] || main('div[lang]')[0];
     const text = textEl ? textWithEmoji(textEl).trim() : '';
 
-    const photo = mainNodes(article, '[data-testid="tweetPhoto"] img')[0];
-    const poster = mainNodes(article, 'video[poster]')[0];
+    // 首張圖片：舊版 tweetPhoto；新版直接找 pbs.twimg.com/media 圖片；最後退回影片封面
+    const photo = main('[data-testid="tweetPhoto"] img')[0] || main('img[src*="pbs.twimg.com/media/"]')[0];
+    const poster = main('video[poster]')[0];
     const imageSrc = photo ? photo.getAttribute('src') : poster ? poster.getAttribute('poster') : '';
 
-    const avatar = mainNodes(article, '[data-testid="Tweet-User-Avatar"] img')[0];
-    const timeEl = mainNodes(article, 'time[datetime]')[0];
+    const avatar =
+      main('[data-testid="Tweet-User-Avatar"] img')[0] ||
+      main('img[src*="/profile_images/"]').find((img) => {
+        const a = img.closest('a[href]');
+        return !a || isAuthorLink(a);
+      });
+
+    const timeEl = main('time[datetime]')[0];
+    const isoTime = (timeEl && timeEl.getAttribute('datetime')) || snowflakeToIso(status.id);
 
     return {
       id: status.id,
@@ -1379,7 +1465,7 @@ textarea.input{resize:vertical;min-height:70px;font-family:Consolas,"Cascadia Co
       text,
       imageUrl: imageSrc ? upgradeImageUrl(imageSrc) : '',
       avatarUrl: avatar ? avatar.getAttribute('src') || '' : '',
-      isoTime: timeEl ? timeEl.getAttribute('datetime') || '' : '',
+      isoTime,
     };
   }
 
@@ -1447,7 +1533,9 @@ textarea.input{resize:vertical;min-height:70px;font-family:Consolas,"Cascadia Co
     let fg = '';
     let ring = '';
     try {
-      const ref = bar.querySelector('[data-testid="reply"]');
+      const ref =
+        bar.querySelector('[data-testid="reply"]') ||
+        Array.from(bar.querySelectorAll('button, [role="button"]')).find((b) => !b.closest('.x2dc-btn-group'));
       if (ref) fg = window.getComputedStyle(ref.querySelector('div[dir]') || ref).color;
       ring = window.getComputedStyle(document.body).backgroundColor;
     } catch (e) {
@@ -1521,7 +1609,7 @@ textarea.input{resize:vertical;min-height:70px;font-family:Consolas,"Cascadia Co
     if (!state.config) return;
     state.scanCount++;
     const buttons = enabledButtons();
-    document.querySelectorAll(TWEET_SELECTOR).forEach((article) => {
+    getTweetArticles().forEach((article) => {
       try {
         processArticle(article, buttons);
       } catch (err) {
@@ -1533,7 +1621,7 @@ textarea.input{resize:vertical;min-height:70px;font-family:Consolas,"Cascadia Co
 
   /** 診斷目前頁面的注入狀態（油猴選單「🩺 診斷按鈕注入」） */
   function diagnoseInjection() {
-    const articles = [...document.querySelectorAll(TWEET_SELECTOR)];
+    const articles = getTweetArticles();
     const bars = articles.filter((a) => findActionBar(a)).length;
     const groups = document.querySelectorAll('.x2dc-btn-group').length;
     const firstGroup = document.querySelector('.x2dc-btn-group');
@@ -1624,7 +1712,7 @@ textarea.input{resize:vertical;min-height:70px;font-family:Consolas,"Cascadia Co
   async function onShareClick(buttonId, btnEl) {
     const button = state.config.buttons.find((b) => b.id === buttonId);
     if (!button) return;
-    const article = btnEl.closest(TWEET_SELECTOR);
+    const article = findTweetArticle(btnEl);
     if (!article) {
       toast('找不到對應的貼文，請重新整理頁面後再試', { type: 'error' });
       return;
@@ -2682,7 +2770,7 @@ textarea.input{resize:vertical;min-height:70px;font-family:Consolas,"Cascadia Co
       buildPayload, isValidWebhookUrl, isValidThreadId, validateDestination, validateButton, normalizeConfig,
       defaultConfig, normalizeHex, hexToRgba, bytesToBase64, base64ToBytes, utf8ToBase64, base64ToUtf8,
       buildSyncEnvelope, openSyncEnvelope, encodeConnectionCode, decodeConnectionCode, parseRetryAfterMs,
-      describeDiscordError, postWebhook, isInQuote, findActionBar, extractStatusInfo, extractTweetData,
+      describeDiscordError, postWebhook, isInQuote, snowflakeToIso, findActionBar, extractStatusInfo, extractTweetData,
       openSettings, closeSettings, syncPull, syncPush, checkForUpdate, parseImportedConfig,
     });
     if (result === 'skip-boot') return;
